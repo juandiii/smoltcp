@@ -419,6 +419,9 @@ pub struct Socket<'a> {
     assembler: Assembler,
     rx_buffer: SocketBuffer<'a>,
     rx_fin_received: bool,
+    /// The sequence number of a FIN that arrived before the data in front of it, which
+    /// the segment that ends there takes as its own.
+    rx_fin_early: Option<TcpSeqNumber>,
     tx_buffer: SocketBuffer<'a>,
     /// Interval after which, if no inbound packets are received, the connection is aborted.
     timeout: Option<Duration>,
@@ -524,6 +527,7 @@ impl<'a> Socket<'a> {
             tx_buffer,
             rx_buffer,
             rx_fin_received: false,
+            rx_fin_early: None,
             timeout: None,
             keep_alive: None,
             hop_limit: None,
@@ -828,6 +832,7 @@ impl<'a> Socket<'a> {
         self.tx_buffer.clear();
         self.rx_buffer.clear();
         self.rx_fin_received = false;
+        self.rx_fin_early = None;
         self.listen_endpoint = IpListenEndpoint::default();
         self.tuple = None;
         self.local_seq_no = TcpSeqNumber::default();
@@ -1724,6 +1729,17 @@ impl<'a> Socket<'a> {
         if control == TcpControl::Fin && window_start < segment_start {
             tcp_trace!("ignoring FIN because we don't have full data yet. window_start={} segment_start={}", window_start, segment_start);
             control = TcpControl::None;
+            // Remembered: the segment that fills the hole up to it carries it.
+            self.rx_fin_early = Some(segment_end);
+        } else if control == TcpControl::None
+            && segment_start <= window_start
+            && self.rx_fin_early == Some(segment_end)
+        {
+            tcp_trace!("taking the FIN that arrived early at {}", segment_end);
+            control = TcpControl::Fin;
+        }
+        if control == TcpControl::Fin {
+            self.rx_fin_early = None;
         }
 
         // Validate and update the state.
@@ -4662,6 +4678,42 @@ mod test {
             })
         );
         assert_eq!(s.state, State::Established);
+    }
+
+    #[test]
+    fn test_established_fin_before_its_data() {
+        let mut s = socket_established();
+        // The FIN overtook the data in front of it: ignored for now.
+        send!(
+            s,
+            TcpRepr {
+                control: TcpControl::Fin,
+                seq_number: REMOTE_SEQ + 1 + 6,
+                ack_number: Some(LOCAL_SEQ + 1),
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state, State::Established);
+        // The data that ends where the FIN is: it takes the FIN, which is acked with it.
+        send!(
+            s,
+            TcpRepr {
+                seq_number: REMOTE_SEQ + 1,
+                ack_number: Some(LOCAL_SEQ + 1),
+                payload: &b"abcdef"[..],
+                ..SEND_TEMPL
+            }
+        );
+        assert_eq!(s.state, State::CloseWait);
+        recv!(
+            s,
+            [TcpRepr {
+                seq_number: LOCAL_SEQ + 1,
+                ack_number: Some(REMOTE_SEQ + 1 + 6 + 1),
+                window_len: 58,
+                ..RECV_TEMPL
+            }]
+        );
     }
 
     #[test]
